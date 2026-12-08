@@ -25,9 +25,10 @@ public enum Repo: String, CaseIterable, Sendable {
     /// five-value weights as a sparsity mask plus fp16 palettes (321 MB,
     /// iOS 18+). Loaded through `AsrModelVersion.phonon2`.
     case phonon2 = "FluidInference/phonon-2-coreml"
-    /// Phonon-2.5 multilingual, dense LUT3 encoder for CPU/GPU execution.
-    /// Published conversion and validation: FluidInference/mobius#113.
-    case phonon25 = "Muesli-HQ/phonon-2.5-coreml"
+    /// Phonon-2.5 multilingual. The encoder uses the sparse five-value layout with
+    /// silu/sigmoid in exact exp form, so it runs on the Neural Engine with transcripts
+    /// identical to the GPU build. Conversion: FluidInference/mobius#113 plus `--exact-sigmoid`.
+    case phonon25 = "ferdinandl007/phonon-2.5-ane-coreml"
     /// Underdog Bark 3.0 (Conway Research): post-training of parakeet-tdt-0.6b-v3
     /// (via moondream/parakeet-ultra), English, verbatim. Same tokenizer, window and
     /// decoder/joint contract as v3; the encoder keeps the checkpoint's exact
@@ -383,7 +384,7 @@ public enum Repo: String, CaseIterable, Sendable {
         case .diarizer:
             return "df2625ac79a7ac6b65ad868fee6d80f320da4232"
         case .phonon25:
-            return "a042ef89966d289df295709b58ffdabb50bd2510"
+            return "a3de99843d5a0c69ea83ba83aa2ff60f28783da8"
         default:
             return "main"
         }
@@ -473,9 +474,14 @@ public enum Repo: String, CaseIterable, Sendable {
     /// `KokoroAneResourceDownloader.ensureLexiconCache` /
     /// `ensureEnglishLexicon` instead, so a bare `ModelHub.download(.kokoro)`
     /// no longer leaves `us_lexicon_cache.json` in the cache.
+    ///
+    /// Supertonic-3 opts out too (#1191): its repo root has both `Config.json`
+    /// and `config.json`, which collide on a case-insensitive volume (macOS,
+    /// the iOS Simulator) and fail the download. The two root files it reads,
+    /// `tts.json` and `unicode_indexer.json`, are in its required files.
     var sweepsRootMetadata: Bool {
         switch self {
-        case .kokoro:
+        case .kokoro, .supertonic3:
             return false
         default:
             return true
@@ -1990,9 +1996,12 @@ public enum ModelNames {
         // re-download. See mobius laishere-coreml docs/trials-and-errors.md.
         public static let noise = "KokoroNoise_v2.mlmodelc"
         public static let vocoder = "KokoroVocoder.mlmodelc"
-        // Opt-in v2 (`KokoroAneVocoderPrecision.float32`): fp32 compute. The fp16
-        // Core ML CPU path on SME chips (A19 Pro, A20, M5) corrupts the first
-        // ~1 s of long utterances (robotic onset). See issue #1135.
+        // v2: fp32 compute. The fp16 Core ML CPU path on SME chips (A19 Pro, A20,
+        // M5) corrupts the first ~1 s of long utterances (robotic onset). Run by
+        // default for passes of `KokoroAneVocoderPrecision.float32Frames` (640)
+        // acoustic frames or more whenever the Vocoder's route runs on that path
+        // (`.automatic`, loaded by the first such pass); `.float16` opts out.
+        // Fetched on top of `requiredModels`, not part of them. See issue #1135.
         public static let vocoderFloat32 = "KokoroVocoder_v2.mlmodelc"
         // v2: COLA-normalized iSTFT deconv weights (raw output was exactly 1.5x
         // the PyTorch reference). Renamed (not overwritten) so cached clients

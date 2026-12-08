@@ -80,7 +80,8 @@ public final class CohereMelSpectrogram {
     public let config: Config
     public let nFFT: Int
     private let paddedWindow: [Float]
-    private let melFilter: [[Float]]
+    /// Slaney filterbank, row-major `[nMels, nBins]`, the left operand of the mel matmul.
+    private let melFilterFlat: [Float]
     private let fftSetup: vDSP.FFT<DSPSplitComplex>
 
     public init(config: Config = Config()) {
@@ -106,9 +107,10 @@ public final class CohereMelSpectrogram {
         }
         self.paddedWindow = padded
 
-        self.melFilter = Self.slaneyMelFilter(
+        self.melFilterFlat = Self.slaneyMelFilter(
             sampleRate: config.sampleRate, nFFT: self.nFFT,
-            nMels: config.nMels, fMin: config.fMin, fMax: config.fMax)
+            nMels: config.nMels, fMin: config.fMin, fMax: config.fMax
+        ).flatMap { $0 }
 
         let log2n = vDSP_Length(Int(log2(Double(self.nFFT))))
         guard let setup = vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self) else {
@@ -153,68 +155,84 @@ public final class CohereMelSpectrogram {
         var imagp = [Float](repeating: 0, count: halfN)
         var windowed = [Float](repeating: 0, count: nFFT)
 
-        for frame in 0..<nFrames {
-            let start = frame * config.hopLength
-            vDSP_vmul(
-                UnsafePointer(padded).advanced(by: start), 1,
-                paddedWindow, 1,
-                &windowed, 1,
-                vDSP_Length(nFFT))
+        padded.withUnsafeBufferPointer { paddedBuf in
+            guard let paddedBase = paddedBuf.baseAddress else { return }
+            for frame in 0..<nFrames {
+                let start = frame * config.hopLength
+                vDSP_vmul(
+                    paddedBase.advanced(by: start), 1,
+                    paddedWindow, 1,
+                    &windowed, 1,
+                    vDSP_Length(nFFT))
 
-            // Pack to split-complex.
-            windowed.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                base.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
-                    realp.withUnsafeMutableBufferPointer { rBuf in
-                        imagp.withUnsafeMutableBufferPointer { iBuf in
-                            var split = DSPSplitComplex(
-                                realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
-                            vDSP_ctoz(cbuf, 2, &split, 1, vDSP_Length(halfN))
+                // Pack to split-complex.
+                windowed.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    base.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
+                        realp.withUnsafeMutableBufferPointer { rBuf in
+                            imagp.withUnsafeMutableBufferPointer { iBuf in
+                                var split = DSPSplitComplex(
+                                    realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                                vDSP_ctoz(cbuf, 2, &split, 1, vDSP_Length(halfN))
+                            }
                         }
                     }
                 }
-            }
 
-            realp.withUnsafeMutableBufferPointer { rBuf in
-                imagp.withUnsafeMutableBufferPointer { iBuf in
-                    var split = DSPSplitComplex(
-                        realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
-                    fftSetup.forward(input: split, output: &split)
+                realp.withUnsafeMutableBufferPointer { rBuf in
+                    imagp.withUnsafeMutableBufferPointer { iBuf in
+                        var split = DSPSplitComplex(
+                            realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                        fftSetup.forward(input: split, output: &split)
+                    }
+                }
+
+                // vDSP packed: realp[0] = DC real, imagp[0] = Nyquist real.
+                // Interior bins (1..<halfN): (realp[k], imagp[k]). Scale by 0.5 to
+                // match numpy/torch rfft.
+                // The squared magnitude is the power spectrum for the default
+                // magPower 2; any other exponent is pow(|X|^2, magPower / 2).
+                let scale: Float = 0.5
+                let halfPower = config.magPower / 2
+                @inline(__always) func powerOf(_ squared: Float) -> Float {
+                    halfPower == 1 ? squared : pow(squared, halfPower)
+                }
+                let dc = realp[0] * scale
+                power[0 * nFrames + frame] = powerOf(dc * dc)
+                let ny = imagp[0] * scale
+                power[(nBins - 1) * nFrames + frame] = powerOf(ny * ny)
+                for k in 1..<halfN {
+                    let r = realp[k] * scale
+                    let im = imagp[k] * scale
+                    power[k * nFrames + frame] = powerOf(r * r + im * im)
                 }
             }
-
-            // vDSP packed: realp[0] = DC real, imagp[0] = Nyquist real.
-            // Interior bins (1..<halfN): (realp[k], imagp[k]). Scale by 0.5 to
-            // match numpy/torch rfft.
-            let scale: Float = 0.5
-            let dcMag = abs(realp[0] * scale)
-            power[0 * nFrames + frame] = pow(dcMag, config.magPower)
-            let nyMag = abs(imagp[0] * scale)
-            power[(nBins - 1) * nFrames + frame] = pow(nyMag, config.magPower)
-            for k in 1..<halfN {
-                let r = realp[k] * scale
-                let im = imagp[k] * scale
-                let mag = sqrt(r * r + im * im)
-                power[k * nFrames + frame] = pow(mag, config.magPower)
-            }
         }
 
-        // Mel filterbank.
-        var mel = [[Float]](repeating: [Float](repeating: 0, count: nFrames), count: config.nMels)
-        for m in 0..<config.nMels {
-            let filt = melFilter[m]
-            for f in 0..<nFrames {
-                var sum: Float = 0
-                for k in 0..<nBins { sum += filt[k] * power[k * nFrames + f] }
-                mel[m][f] = sum
-            }
+        // Mel filterbank via Accelerate matrix multiply: [nMels, nBins] x [nBins, nFrames].
+        var melFlat = [Float](repeating: 0, count: config.nMels * nFrames)
+        vDSP_mmul(
+            melFilterFlat, 1,
+            power, 1,
+            &melFlat, 1,
+            vDSP_Length(config.nMels),
+            vDSP_Length(nFrames),
+            vDSP_Length(nBins))
+
+        // Natural log with additive guard, in place (passing the array both by
+        // value and inout would copy it on write).
+        var logGuard = config.logZeroGuard
+        var totalElements = Int32(melFlat.count)
+        melFlat.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_vsadd(base, 1, &logGuard, base, 1, vDSP_Length(buf.count))
+            vvlogf(base, base, &totalElements)
         }
 
-        // Natural log with additive guard.
+        var mel = [[Float]](repeating: [], count: config.nMels)
         for m in 0..<config.nMels {
-            for f in 0..<nFrames {
-                mel[m][f] = log(mel[m][f] + config.logZeroGuard)
-            }
+            let base = m * nFrames
+            mel[m] = Array(melFlat[base..<(base + nFrames)])
         }
 
         // Per-feature CMVN (ddof=1) over valid frames.
@@ -654,6 +672,9 @@ public actor CoherePipeline {
     public struct TranscriptionResult: Sendable {
         public let text: String
         public let tokenIds: [Int]
+        /// Encoder time summed over the windows of this call. With
+        /// `transcribeLong(maxConcurrency:)` above 1 the windows overlap in
+        /// time, so this and `decoderSeconds` can exceed `totalSeconds`.
         public let encoderSeconds: Double
         public let decoderSeconds: Double
         public let totalSeconds: Double
@@ -687,6 +708,34 @@ public actor CoherePipeline {
         return max(0, min(maxNewTokens + promptCount - 1, cacheLength))
     }
 
+    /// Everything a window decode needs besides its audio, resolved once per call
+    /// so serial and concurrent windows run with identical settings.
+    struct WindowSettings: Sendable {
+        let prompt: [Int]
+        let budget: Int
+        let repetitionPenalty: Float
+        let noRepeatNgram: Int
+
+        init(
+            models: LoadedModels,
+            language: CohereAsrConfig.Language?,
+            transcriptMode: CohereAsrConfig.TranscriptMode,
+            maxNewTokens: Int?,
+            repetitionPenalty: Float?,
+            noRepeatNgram: Int?
+        ) throws {
+            prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
+            budget = CoherePipeline.resolveMaxNewTokens(
+                requested: maxNewTokens, cacheLength: models.cacheLength, promptCount: prompt.count)
+            self.repetitionPenalty = repetitionPenalty ?? models.model.defaultRepetitionPenalty
+            self.noRepeatNgram = noRepeatNgram ?? models.model.defaultNoRepeatNgram
+            guard self.repetitionPenalty > 0 else {
+                throw CohereAsrError.invalidInput(
+                    "repetitionPenalty must be positive (1.0 disables it), got \(self.repetitionPenalty)")
+            }
+        }
+    }
+
     /// Transcribe up to 35 s of 16 kHz mono audio in one window.
     ///
     /// Omitting `language` means English on every model. Pass `nil` to let
@@ -705,13 +754,30 @@ public actor CoherePipeline {
         repetitionPenalty: Float? = nil,
         noRepeatNgram: Int? = nil
     ) async throws -> TranscriptionResult {
+        let settings = try WindowSettings(
+            models: models, language: language, transcriptMode: transcriptMode,
+            maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
+        return try await Self.transcribeWindow(
+            audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
+    }
+
+    /// Mel → encoder → cache-external decode → detokenize for one window of at
+    /// most 35 s. `transcribe` and every `transcribeLong` window, serial or
+    /// concurrent, go through here so they throw and log the same way. The
+    /// mel extractor is built per call from `melConfig` (the actor's own
+    /// instance cannot leave the actor; building one costs well under a
+    /// millisecond), so windows can run concurrently.
+    private static func transcribeWindow(
+        audio: [Float],
+        models: LoadedModels,
+        settings: WindowSettings,
+        melConfig: CohereMelSpectrogram.Config,
+        label: String?
+    ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
-        let prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
-        let penalty = repetitionPenalty ?? models.model.defaultRepetitionPenalty
-        let ngram = noRepeatNgram ?? models.model.defaultNoRepeatNgram
 
         // 1) Mel spectrogram + pad to 3500
-        let melOut = melExtractor.compute(audio: audio)
+        let melOut = CohereMelSpectrogram(config: melConfig).compute(audio: audio)
         let (paddedMel, featureLength) = CohereMelSpectrogram.padOrTruncate(
             mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: 3_500)
         guard featureLength > 0 else {
@@ -727,17 +793,13 @@ public actor CoherePipeline {
 
         // 3) Cache-external decode
         let dec0 = CFAbsoluteTimeGetCurrent()
-        let budget = Self.resolveMaxNewTokens(
-            requested: maxNewTokens,
-            cacheLength: models.cacheLength,
-            promptCount: prompt.count)
         let decoded = try await decodeCacheExternal(
             encoderHidden: encoderHidden,
             encoderValidFrames: encoderValid,
-            prompt: prompt,
-            maxNewTokens: budget,
-            repetitionPenalty: penalty,
-            noRepeatNgram: ngram,
+            prompt: settings.prompt,
+            maxNewTokens: settings.budget,
+            repetitionPenalty: settings.repetitionPenalty,
+            noRepeatNgram: settings.noRepeatNgram,
             decoder: models.decoder,
             numLayers: models.numDecoderLayers,
             kvHeads: models.numKVHeads,
@@ -746,14 +808,22 @@ public actor CoherePipeline {
             cacheDType: models.cacheDataType,
             useStaticSelfMask: models.decoderVariant.usesStaticSelfMask)
         let decoderSecs = CFAbsoluteTimeGetCurrent() - dec0
+        let prefix = label.map { "\($0): " } ?? ""
         if decoded.hitCap {
             pipelineLogger.warning(
-                "Window hit the \(budget)-token decode cap without EOS "
+                "\(prefix)Window hit the \(settings.budget)-token decode cap without EOS "
                     + "(\(models.cacheLength)-slot cache); trailing speech in this window was dropped.")
+        }
+        if let label {
+            pipelineLogger.debug(
+                "\(label): \(decoded.tokens.count) tokens, "
+                    + "encoder \(String(format: "%.2f", encoderSecs))s, "
+                    + "decoder \(String(format: "%.2f", decoderSecs))s"
+                    + (decoded.hitCap ? ", hit cap" : ""))
         }
 
         // 4) Detokenize
-        let text = Self.convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
+        let text = convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
 
         return TranscriptionResult(
             text: text,
@@ -766,24 +836,133 @@ public actor CoherePipeline {
 
     // MARK: Long-form (sliding-window over the 35 s single-chunk encoder)
 
-    /// Transcribe arbitrary-length audio by sliding the existing 35 s encoder
-    /// window with a 5 s overlap and merging adjacent chunks via token-level
-    /// longest-common-substring.
+    /// How `transcribeLong` cuts audio longer than one 35 s encoder window.
+    /// Audio that fits one window is decoded as one window whatever the mode.
+    public enum ChunkingMode: Sendable, Equatable {
+        /// `.pauseAligned()` for a named language written without spaces
+        /// (Japanese, Chinese), `.sliding` for everything else, including a
+        /// detected language. The default.
+        case automatic
+        /// 35 s windows every 30 s, stitched at the longest common token run
+        /// inside the 5 s overlap (upstream `overlap_chunk_second: 5`).
+        case sliding
+        /// Non-overlapping chunks of at most `maxSeconds` (clamped to 5...35),
+        /// each ending at the quietest 100 ms of the `searchSeconds` before
+        /// that limit (clamped to 1...maxSeconds/2). The defaults are the
+        /// values the Japanese/Chinese path was measured with in #1140. Long
+        /// multi-speaker recordings whose seams the sliding merge gets wrong
+        /// are the other use.
+        case pauseAligned(
+            maxSeconds: Float = CohereAsrConfig.pauseChunkSeconds,
+            searchSeconds: Float = CohereAsrConfig.pauseSearchSeconds)
+    }
+
+    /// Whether every sample stays below `peakThreshold` (default `1e-3`,
+    /// -60 dBFS). A peak gate rather than window RMS, so a brief quiet
+    /// utterance inside an otherwise silent window keeps the window.
+    public static func isEffectivelySilent(
+        _ samples: ArraySlice<Float>, peakThreshold: Float = 1e-3
+    ) -> Bool {
+        guard !samples.isEmpty else { return true }
+        var peak: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
+        }
+        return peak < peakThreshold
+    }
+
+    /// Pause-chunk geometry for `mode` and `language`, in samples after the
+    /// clamps; `nil` means sliding windows.
+    static func pauseGeometry(
+        for mode: ChunkingMode, language: CohereAsrConfig.Language?,
+        sampleRate: Int = CohereAsrConfig.sampleRate
+    ) -> (maxSamples: Int, searchSamples: Int)? {
+        switch mode {
+        case .automatic:
+            guard let language, language.writesWithoutSpaces else { return nil }
+            return pauseGeometry(for: .pauseAligned(), language: language, sampleRate: sampleRate)
+        case .sliding:
+            return nil
+        case .pauseAligned(let maxSeconds, let searchSeconds):
+            let maxS = min(max(5.0, maxSeconds), CohereAsrConfig.maxAudioSeconds)
+            let searchS = min(max(1.0, searchSeconds), maxS * 0.5)
+            return (Int(maxS * Float(sampleRate)), Int(searchS * Float(sampleRate)))
+        }
+    }
+
+    /// `windowSamples`-long windows every `hopSamples` over `count` samples.
+    /// A final window that would hold nothing but the previous window's
+    /// overlap is dropped.
+    static func slidingWindowRanges(count: Int, windowSamples: Int, hopSamples: Int) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var start = 0
+        while start < count {
+            let end = min(start + windowSamples, count)
+            if !ranges.isEmpty, end - start <= windowSamples - hopSamples { break }
+            ranges.append(start..<end)
+            if end >= count { break }
+            start += hopSamples
+        }
+        return ranges
+    }
+
+    /// Join per-window token streams in order. Windows that share audio are
+    /// merged at the longest common token run in the overlap
+    /// (`mergeTokenStreams`); windows that do not (pause chunks, or sliding
+    /// windows separated by a skipped silent window) are concatenated, since
+    /// the merge heuristic would otherwise cut speech at a chance repeat.
+    static func stitchTokens(_ windows: [(range: Range<Int>, tokens: [Int])]) -> [Int] {
+        var out: [Int] = []
+        var previousEnd: Int?
+        for window in windows {
+            if let previousEnd, previousEnd > window.range.lowerBound {
+                out = mergeTokenStreams(prefix: out, suffix: window.tokens)
+            } else {
+                out += window.tokens
+            }
+            previousEnd = window.range.upperBound
+        }
+        return out
+    }
+
+    /// Whether `text` reads as a script written without spaces: it has
+    /// Han, Hiragana or Katakana characters and no internal whitespace.
+    static func looksSpaceless(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
+        return trimmed.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0xFF66...0xFF9F:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Transcribe arbitrary-length audio.
     ///
-    /// Audio ≤ `CohereAsrConfig.maxAudioSeconds` short-circuits to the
-    /// single-chunk `transcribe()` path and is byte-identical to it. Longer
-    /// audio is split at `chunkHopSeconds = maxAudioSeconds − chunkOverlapSeconds`
-    /// hops; chunk windows of `maxAudioSeconds` are decoded independently and
-    /// stitched. Encoder/decoder/total seconds are summed across chunks.
+    /// Audio that fits one 35 s encoder window is decoded as one window and
+    /// is byte-identical to `transcribe()`, whatever `chunking` says. Longer
+    /// audio is cut per `chunking`: by default 35 s windows every 30 s whose
+    /// 5 s overlap is stitched at the longest common token run (upstream
+    /// `overlap_chunk_second: 5`), or, for a named Japanese or Chinese,
+    /// non-overlapping chunks of at most 20 s that end at pauses, because the
+    /// sliding window loses whole sentences there (#1140). Each window gets
+    /// its own encoder pass (fixed `[1, 128, 3500]` mel) and a fresh decoder
+    /// cache.
     ///
-    /// Mirrors the upstream Python pipeline's `overlap_chunk_second: 5`. No
-    /// model changes — the encoder still sees a fixed `[1, 128, 3500]` mel and
-    /// the decoder cache is reset per chunk.
+    /// `skipSilentWindows` drops windows whose peak stays below -60 dBFS
+    /// (`isEffectivelySilent`) before they reach the encoder; neighbours of a
+    /// skipped window are concatenated, not merged. `maxConcurrency` runs that
+    /// many windows at once through the shared encoder and decoder; with
+    /// values above 1 the `encoderSeconds` / `decoderSeconds` sums cover
+    /// overlapping time and can exceed `totalSeconds`.
     ///
-    /// Languages written without spaces (Japanese, Chinese) take a different
-    /// path: the audio is cut into non-overlapping chunks of at most
-    /// `pauseChunkSeconds` that start and end at pauses, and the chunk texts
-    /// are joined. The sliding window loses whole sentences there (#1140).
+    /// Text: pause chunks of a language written without spaces (named, or
+    /// detected when every chunk reads as Han or kana) are joined directly;
+    /// otherwise the stitched tokens are detokenized.
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
@@ -791,162 +970,149 @@ public actor CoherePipeline {
         transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
         repetitionPenalty: Float? = nil,
-        noRepeatNgram: Int? = nil
+        noRepeatNgram: Int? = nil,
+        chunking: ChunkingMode = .automatic,
+        skipSilentWindows: Bool = false,
+        maxConcurrency: Int = 1
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
+        let settings = try WindowSettings(
+            models: models, language: language, transcriptMode: transcriptMode,
+            maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
 
         let sr = CohereAsrConfig.sampleRate
-        let chunkSamples = Int(CohereAsrConfig.maxAudioSeconds) * sr
+        let windowSamples = Int(CohereAsrConfig.maxAudioSeconds) * sr
         let hopSamples = Int(CohereAsrConfig.chunkHopSeconds) * sr
 
-        // Short audio: pass through unchanged.
-        if audio.count <= chunkSamples {
-            return try await transcribe(
-                audio: audio,
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram)
+        // One window is one window, whatever the mode.
+        if audio.count <= windowSamples {
+            if skipSilentWindows, Self.isEffectivelySilent(audio[...]) {
+                return Self.emptyResult(since: total0)
+            }
+            return try await Self.transcribeWindow(
+                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
         }
 
         // Language detection (`nil`) cannot tell a spaceless script apart, so
-        // detected Japanese/Chinese takes the sliding window, which loses
-        // sentences on long read speech (#1140). Name the language to get the
-        // pause-aligned chunks.
-        if language == nil {
+        // detected Japanese/Chinese takes the sliding window under
+        // `.automatic`; name the language, or pass `.pauseAligned()`.
+        if language == nil, chunking == .automatic {
             pipelineLogger.info(
                 "Long audio with language detection uses the 35 s sliding window; "
-                    + "pass .japanese or .chinese explicitly for pause-aligned chunks (#1140).")
-        }
-        if let language, language.writesWithoutSpaces {
-            return try await transcribePauseChunks(
-                audio: audio,
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram,
-                startTime: total0)
+                    + "pass .japanese or .chinese, or chunking: .pauseAligned(), for pause-aligned chunks (#1140).")
         }
 
-        var mergedTokens: [Int] = []
+        let pause = Self.pauseGeometry(for: chunking, language: language)
+        var ranges: [Range<Int>]
+        if let pause {
+            ranges = Self.pauseAlignedChunks(
+                audio,
+                maxChunkSamples: pause.maxSamples,
+                searchSamples: pause.searchSamples,
+                windowSamples: CohereAsrConfig.pauseEnergyWindowSamples)
+        } else {
+            ranges = Self.slidingWindowRanges(count: audio.count, windowSamples: windowSamples, hopSamples: hopSamples)
+        }
+        if skipSilentWindows {
+            let kept = ranges.filter { !Self.isEffectivelySilent(audio[$0]) }
+            if kept.count < ranges.count {
+                pipelineLogger.info("Skipped \(ranges.count - kept.count) silent window(s) of \(ranges.count).")
+            }
+            ranges = kept
+            if ranges.isEmpty { return Self.emptyResult(since: total0) }
+        }
+
+        let windows = try await Self.decodeWindows(
+            ranges, of: audio, models: models, settings: settings,
+            melConfig: melExtractor.config, maxConcurrency: maxConcurrency)
+
         var encoderSecs: Double = 0
         var decoderSecs: Double = 0
         var cappedWindows = 0
-        var start = 0
-        var chunkIndex = 0
+        for window in windows {
+            encoderSecs += window.result.encoderSeconds
+            decoderSecs += window.result.decoderSeconds
+            cappedWindows += window.result.cappedWindows
+        }
+        let tokens = Self.stitchTokens(windows.map { ($0.range, $0.result.tokenIds) })
 
-        while start < audio.count {
-            let end = min(start + chunkSamples, audio.count)
-            let chunk = Array(audio[start..<end])
-
-            // Don't bother decoding a final tail of pure overlap — the previous
-            // chunk already covered it.
-            if chunkIndex > 0, (end - start) <= (chunkSamples - hopSamples) {
-                break
-            }
-
-            let result = try await transcribe(
-                audio: chunk,
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram)
-
-            encoderSecs += result.encoderSeconds
-            decoderSecs += result.decoderSeconds
-            cappedWindows += result.cappedWindows
-            pipelineLogger.debug(
-                "Window \(chunkIndex) [\(start / sr)s, \(end / sr)s): \(result.tokenIds.count) tokens, "
-                    + "encoder \(String(format: "%.2f", result.encoderSeconds))s, "
-                    + "decoder \(String(format: "%.2f", result.decoderSeconds))s"
-                    + (result.cappedWindows > 0 ? ", hit cap" : ""))
-
-            mergedTokens = Self.mergeTokenStreams(prefix: mergedTokens, suffix: result.tokenIds)
-
-            chunkIndex += 1
-            if end >= audio.count { break }
-            start += hopSamples
+        let text: String
+        let texts = windows.map { $0.result.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let spaceless = language?.writesWithoutSpaces ?? texts.filter { !$0.isEmpty }.allSatisfy(Self.looksSpaceless)
+        if pause != nil, spaceless {
+            // The SentencePiece `▁` that opens each chunk would otherwise turn
+            // into a space inside a script that has none.
+            text = texts.filter { !$0.isEmpty }.joined()
+        } else {
+            text = Self.convertTokensToText(tokens, vocabulary: models.vocabulary)
         }
 
-        let text = Self.convertTokensToText(mergedTokens, vocabulary: models.vocabulary)
         return TranscriptionResult(
             text: text,
-            tokenIds: mergedTokens,
+            tokenIds: tokens,
             encoderSeconds: encoderSecs,
             decoderSeconds: decoderSecs,
             totalSeconds: CFAbsoluteTimeGetCurrent() - total0,
             cappedWindows: cappedWindows)
     }
 
-    /// Long-form path for languages written without spaces: decode
-    /// non-overlapping chunks that start and end at pauses, and join their
-    /// texts with no separator.
-    ///
-    /// The 35 s sliding window loses whole sentences of Japanese read speech:
-    /// a window that starts a few seconds into an utterance makes the decoder
-    /// skip ahead to a later sentence and stop, and windows holding several
-    /// sentences drop some. Upstream PyTorch does the same on those windows.
-    /// Chunks of at most `pauseChunkSeconds` cut at the quietest point of the
-    /// `pauseSearchSeconds` before that limit keep almost every sentence (#1140).
-    private func transcribePauseChunks(
-        audio: [Float],
+    private static func emptyResult(since start: CFAbsoluteTime) -> TranscriptionResult {
+        TranscriptionResult(
+            text: "", tokenIds: [], encoderSeconds: 0, decoderSeconds: 0,
+            totalSeconds: CFAbsoluteTimeGetCurrent() - start, cappedWindows: 0)
+    }
+
+    /// Decode `ranges` of `audio` through `transcribeWindow`, at most
+    /// `maxConcurrency` at a time, returning the results in range order. Mel
+    /// runs inside each task alongside the other windows' encoder and decoder
+    /// work. An error in one window cancels the rest; so does cancelling the
+    /// calling task.
+    private static func decodeWindows(
+        _ ranges: [Range<Int>],
+        of audio: [Float],
         models: LoadedModels,
-        language: CohereAsrConfig.Language,
-        transcriptMode: CohereAsrConfig.TranscriptMode,
-        maxNewTokens: Int?,
-        repetitionPenalty: Float?,
-        noRepeatNgram: Int?,
-        startTime: CFAbsoluteTime
-    ) async throws -> TranscriptionResult {
-        let sr = CohereAsrConfig.sampleRate
-        let chunks = Self.pauseAlignedChunks(
-            audio,
-            maxChunkSamples: Int(CohereAsrConfig.pauseChunkSeconds * Float(sr)),
-            searchSamples: Int(CohereAsrConfig.pauseSearchSeconds * Float(sr)),
-            windowSamples: CohereAsrConfig.pauseEnergyWindowSamples)
+        settings: WindowSettings,
+        melConfig: CohereMelSpectrogram.Config,
+        maxConcurrency: Int
+    ) async throws -> [(range: Range<Int>, result: TranscriptionResult)] {
+        let width = max(1, min(maxConcurrency, ranges.count))
+        let sr = Double(CohereAsrConfig.sampleRate)
+        var results = [TranscriptionResult?](repeating: nil, count: ranges.count)
 
-        var tokens: [Int] = []
-        var texts: [String] = []
-        var encoderSecs: Double = 0
-        var decoderSecs: Double = 0
-        var cappedWindows = 0
-        for (index, range) in chunks.enumerated() {
-            let result = try await transcribe(
-                audio: Array(audio[range]),
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram)
-
-            encoderSecs += result.encoderSeconds
-            decoderSecs += result.decoderSeconds
-            cappedWindows += result.cappedWindows
-            pipelineLogger.debug(
-                "Chunk \(index) [\(String(format: "%.2f", Double(range.lowerBound) / Double(sr)))s, "
-                    + "\(String(format: "%.2f", Double(range.upperBound) / Double(sr)))s): "
-                    + "\(result.tokenIds.count) tokens"
-                    + (result.cappedWindows > 0 ? ", hit cap" : ""))
-
-            tokens += result.tokenIds
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { texts.append(text) }
+        try await withThrowingTaskGroup(of: (Int, TranscriptionResult).self) { group in
+            var next = 0
+            func addNext() {
+                guard next < ranges.count else { return }
+                let index = next
+                next += 1
+                let range = ranges[index]
+                let chunk = Array(audio[range])
+                let label = String(
+                    format: "Window %d [%.2fs, %.2fs)", index, Double(range.lowerBound) / sr,
+                    Double(range.upperBound) / sr)
+                _ = group.addTaskUnlessCancelled {
+                    try Task.checkCancellation()
+                    let result = try await transcribeWindow(
+                        audio: chunk, models: models, settings: settings, melConfig: melConfig, label: label)
+                    return (index, result)
+                }
+            }
+            for _ in 0..<width { addNext() }
+            while let (index, result) = try await group.next() {
+                results[index] = result
+                addNext()
+            }
         }
 
-        return TranscriptionResult(
-            text: texts.joined(),
-            tokenIds: tokens,
-            encoderSeconds: encoderSecs,
-            decoderSeconds: decoderSecs,
-            totalSeconds: CFAbsoluteTimeGetCurrent() - startTime,
-            cappedWindows: cappedWindows)
+        var out: [(range: Range<Int>, result: TranscriptionResult)] = []
+        out.reserveCapacity(ranges.count)
+        for (range, result) in zip(ranges, results) {
+            guard let result else {
+                throw CohereAsrError.decodingFailed("Window \(range) was not decoded (cancelled).")
+            }
+            out.append((range, result))
+        }
+        return out
     }
 
     /// Cut `audio` into contiguous, non-overlapping chunks of at most
@@ -1080,7 +1246,7 @@ public actor CoherePipeline {
 
     // MARK: Encoder
 
-    private func runEncoder(
+    private static func runEncoder(
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model
     ) async throws -> (hidden: MLMultiArray, encoderValidFrames: Int) {
         let nMels = CohereAsrConfig.numMelBins
@@ -1101,7 +1267,7 @@ public actor CoherePipeline {
             "input_features": MLFeatureValue(multiArray: mel),
             "feature_length": MLFeatureValue(multiArray: featLen),
         ])
-        let out = try await encoder.prediction(from: provider)
+        let out = try autoreleasepool { try encoder.prediction(from: provider) }
         guard let hidden = out.featureValue(for: "hidden_states")?.multiArrayValue else {
             throw CohereAsrError.encodingFailed("Encoder output missing 'hidden_states'")
         }
@@ -1130,7 +1296,7 @@ public actor CoherePipeline {
         let hitCap: Bool
     }
 
-    private func decodeCacheExternal(
+    private static func decodeCacheExternal(
         encoderHidden: MLMultiArray,
         encoderValidFrames: Int,
         prompt: [Int],
@@ -1173,47 +1339,107 @@ public actor CoherePipeline {
 
         var allTokens: [Int] = []
         var outputTokens: [Int] = []
+        allTokens.reserveCapacity(cacheLength)
+        outputTokens.reserveCapacity(cacheLength)
         var currentToken = prompt[0]
         var sawEos = false
         let effectiveMax = Self.decodeStepCount(
             maxNewTokens: maxNewTokens, promptCount: prompt.count, cacheLength: cacheLength)
 
+        // Reuse fixed-shape scalar inputs and feature wrappers across steps.
+        // KV caches intentionally stay as Core ML output objects (ANE-resident IOSurfaces)
+        // rather than CPU outputBackings to avoid per-step ANE->CPU copies.
+        let inputId = try MLMultiArray(shape: [1, 1], dataType: .int32)
+        let positionId = try MLMultiArray(shape: [1, 1], dataType: .int32)
+        let inputIdPtr = inputId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
+        let posIdPtr = positionId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
+        let inputIdVal = MLFeatureValue(multiArray: inputId)
+        let positionIdVal = MLFeatureValue(multiArray: positionId)
+        let encHiddenVal = MLFeatureValue(multiArray: encoderHidden)
+        let crossMaskVal = MLFeatureValue(multiArray: crossMask)
+        let kInNames = (0..<numLayers).map { "k_cache_\($0)" }
+        let vInNames = (0..<numLayers).map { "v_cache_\($0)" }
+        let kOutNames = (0..<numLayers).map { "k_cache_\($0)_out" }
+        let vOutNames = (0..<numLayers).map { "v_cache_\($0)_out" }
+
+        // For static v2/v3 decoders, pre-fill the additive causal mask once with -1e4
+        // and unmask a single slot (`selfMask[step] = 0`) on each decode step.
+        let staticSelfMask: MLMultiArray?
+        let staticSelfMaskVal: MLFeatureValue?
+        if useStaticSelfMask {
+            let mask = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: cacheLength)], dataType: cacheDType)
+            Self.fill(mask, range: 0..<cacheLength, with: Self.maskedValue)
+            staticSelfMask = mask
+            staticSelfMaskVal = MLFeatureValue(multiArray: mask)
+        } else {
+            staticSelfMask = nil
+            staticSelfMaskVal = nil
+        }
+
+        // Mirrors the guards inside applyRepetitionPenalty / applyNoRepeatNgram,
+        // so the fast path is taken exactly when both helpers would be no-ops.
+        let needsPenalties = repetitionPenalty != 1.0 || noRepeatNgram > 0
+        var logitBuf: [Float] = []
+
         for step in 0..<effectiveMax {
+            // A cancelled transcription stops between steps instead of
+            // finishing the window (#1237).
+            try Task.checkCancellation()
             if step < prompt.count { currentToken = prompt[step] }
 
-            let inputId = try MLMultiArray(shape: [1, 1], dataType: .int32)
-            inputId[0] = NSNumber(value: currentToken)
+            inputIdPtr[0] = Int32(currentToken)
+            posIdPtr[0] = Int32(step)
 
-            let positionId = try MLMultiArray(shape: [1, 1], dataType: .int32)
-            positionId[0] = NSNumber(value: step)
-
-            let selfMask = try Self.buildSelfAttentionMask(
-                step: step, length: cacheLength, useStatic: useStaticSelfMask, dtype: cacheDType)
+            let selfMaskVal: MLFeatureValue
+            if let mask = staticSelfMask, let val = staticSelfMaskVal {
+                // Slot `step` is written this step; every earlier slot is already open.
+                Self.fill(mask, range: step..<(step + 1), with: 0)
+                selfMaskVal = val
+            } else {
+                let dynMask = try Self.buildSelfAttentionMask(
+                    step: step, length: cacheLength, useStatic: false, dtype: cacheDType)
+                selfMaskVal = MLFeatureValue(multiArray: dynMask)
+            }
 
             var inputs: [String: MLFeatureValue] = [
-                "input_id": MLFeatureValue(multiArray: inputId),
-                "position_id": MLFeatureValue(multiArray: positionId),
-                "encoder_hidden_states": MLFeatureValue(multiArray: encoderHidden),
-                "cross_attention_mask": MLFeatureValue(multiArray: crossMask),
-                "attention_mask": MLFeatureValue(multiArray: selfMask),
+                "input_id": inputIdVal,
+                "position_id": positionIdVal,
+                "encoder_hidden_states": encHiddenVal,
+                "cross_attention_mask": crossMaskVal,
+                "attention_mask": selfMaskVal,
             ]
             for i in 0..<numLayers {
-                inputs["k_cache_\(i)"] = MLFeatureValue(multiArray: kCaches[i])
-                inputs["v_cache_\(i)"] = MLFeatureValue(multiArray: vCaches[i])
+                inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
+                inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
             }
 
             let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
-            let out = try await decoder.prediction(from: provider)
+            // Each step autoreleases IOSurface-backed outputs (the logits and
+            // 2·L cache tensors); without draining them per step a long run
+            // exhausts IOSurface allocation after a few thousand steps (#1237).
+            let out = try autoreleasepool { try decoder.prediction(from: provider) }
 
-            guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
-                throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
+            let nextToken: Int
+            if step < prompt.count - 1 {
+                // Prompt-feeding step: output logits are discarded and the next input is forced.
+                nextToken = prompt[step + 1]
+            } else {
+                guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
+                    throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
+                }
+                if !needsPenalties && logits.dataType == .float32 {
+                    // Plain greedy: argmax straight off the output buffer, same
+                    // vDSP call (and tie / NaN behaviour) as the penalty path.
+                    let count = logits.count
+                    let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
+                    nextToken = Self.argmax(ptr, count: count)
+                } else {
+                    Self.copyLogitsFloat32(logits, into: &logitBuf)
+                    Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
+                    Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
+                    nextToken = Self.argmax(logitBuf)
+                }
             }
-
-            var logitBuf = Self.copyLogitsFloat32(logits)
-            Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
-            Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
-
-            let nextToken = Self.argmax(logitBuf)
             // Record the token that was actually consumed at this step:
             // a prompt token during prompt-feeding (model prediction discarded,
             // input is forced) and the previously-generated token afterwards.
@@ -1235,8 +1461,8 @@ public actor CoherePipeline {
 
             for i in 0..<numLayers {
                 guard
-                    let kOut = out.featureValue(for: "k_cache_\(i)_out")?.multiArrayValue,
-                    let vOut = out.featureValue(for: "v_cache_\(i)_out")?.multiArrayValue
+                    let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
+                    let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
                 else {
                     throw CohereAsrError.decodingFailed(
                         "Missing updated cache for layer \(i)")
@@ -1245,7 +1471,7 @@ public actor CoherePipeline {
                 vCaches[i] = vOut
             }
 
-            currentToken = (step < prompt.count - 1) ? prompt[step + 1] : nextToken
+            currentToken = nextToken
         }
 
         return DecodeOutput(tokens: outputTokens, hitCap: !sawEos)
@@ -1278,22 +1504,32 @@ public actor CoherePipeline {
         zeroFill(mask)
         let firstBlocked = step + 1
         guard firstBlocked < length else { return mask }
+        fill(mask, range: firstBlocked..<length, with: maskedValue)
+        return mask
+    }
 
-        let invalidValue: Float = -1.0e4
-        switch dtype {
+    /// Additive-mask value for positions the decoder must not attend to:
+    /// large enough to zero the softmax weight, small enough for fp16.
+    static let maskedValue: Float = -1.0e4
+
+    /// Write `value` to `mask[0, 0, 0, i]` for every `i` in `range`, for a
+    /// rank-4 `[1, 1, 1, n]` fp16 or fp32 mask (the mask builders, the
+    /// static-mask pre-fill and the per-step unmask all go through here).
+    static func fill(_ mask: MLMultiArray, range: Range<Int>, with value: Float) {
+        guard !range.isEmpty else { return }
+        switch mask.dataType {
         case .float32:
-            let ptr = mask.dataPointer.bindMemory(to: Float.self, capacity: length)
-            for i in firstBlocked..<length { ptr[i] = invalidValue }
+            let ptr = mask.dataPointer.bindMemory(to: Float.self, capacity: range.upperBound)
+            for i in range { ptr[i] = value }
         case .float16:
-            let ptr = mask.dataPointer.bindMemory(to: UInt16.self, capacity: length)
-            let bits = float16Bits(invalidValue)
-            for i in firstBlocked..<length { ptr[i] = bits }
+            let ptr = mask.dataPointer.bindMemory(to: UInt16.self, capacity: range.upperBound)
+            let bits = float16Bits(value)
+            for i in range { ptr[i] = bits }
         default:
-            for i in firstBlocked..<length {
-                mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: invalidValue)
+            for i in range {
+                mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: value)
             }
         }
-        return mask
     }
 
     static func buildCrossAttentionMask(
@@ -1304,46 +1540,21 @@ public actor CoherePipeline {
         zeroFill(mask)
         let valid = max(0, min(encoderValid, encoderSeqLen))
         guard valid < encoderSeqLen else { return mask }
-
-        // Fill invalid positions with -1e4 (additive mask).
-        let invalidValue: Float = -1.0e4
-        switch dtype {
-        case .float32:
-            let ptr = mask.dataPointer.bindMemory(to: Float.self, capacity: encoderSeqLen)
-            for i in valid..<encoderSeqLen { ptr[i] = invalidValue }
-        case .float16:
-            let ptr = mask.dataPointer.bindMemory(to: UInt16.self, capacity: encoderSeqLen)
-            let bits = float16Bits(invalidValue)
-            for i in valid..<encoderSeqLen { ptr[i] = bits }
-        default:
-            for i in valid..<encoderSeqLen {
-                mask[[0, 0, 0, NSNumber(value: i)] as [NSNumber]] = NSNumber(value: invalidValue)
-            }
-        }
+        fill(mask, range: valid..<encoderSeqLen, with: maskedValue)
         return mask
     }
 
-    /// Convert a Float32 value to IEEE 754 binary16 bit pattern.
-    private static func float16Bits(_ value: Float) -> UInt16 {
+    /// IEEE 754 binary16 bit pattern of `value`.
+    static func float16Bits(_ value: Float) -> UInt16 {
         var v = value
         var dst: UInt16 = 0
-        withUnsafeMutablePointer(to: &v) { srcPtr in
-            withUnsafeMutablePointer(to: &dst) { dstPtr in
-                var srcBuf = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(srcPtr),
-                    height: 1, width: 1, rowBytes: MemoryLayout<Float>.size)
-                var dstBuf = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(dstPtr),
-                    height: 1, width: 1, rowBytes: MemoryLayout<UInt16>.size)
-                _ = vImageConvert_PlanarFtoPlanar16F(&srcBuf, &dstBuf, 0)
-            }
-        }
+        Float16Conversion.fromFloat32(src: &v, dst: &dst, count: 1)
         return dst
     }
 
-    static func copyLogitsFloat32(_ logits: MLMultiArray) -> [Float] {
+    static func copyLogitsFloat32(_ logits: MLMultiArray, into out: inout [Float]) {
         let count = logits.count
-        var out = [Float](repeating: 0, count: count)
+        if out.count != count { out = [Float](repeating: 0, count: count) }
         switch logits.dataType {
         case .float32:
             let src = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
@@ -1353,20 +1564,12 @@ public actor CoherePipeline {
         case .float16:
             let src = logits.dataPointer.bindMemory(to: UInt16.self, capacity: count)
             out.withUnsafeMutableBufferPointer { buf in
-                var srcBuf = vImage_Buffer(
-                    data: UnsafeMutableRawPointer(mutating: src),
-                    height: 1, width: vImagePixelCount(count),
-                    rowBytes: count * MemoryLayout<UInt16>.size)
-                var dstBuf = vImage_Buffer(
-                    data: buf.baseAddress, height: 1,
-                    width: vImagePixelCount(count),
-                    rowBytes: count * MemoryLayout<Float>.size)
-                _ = vImageConvert_Planar16FtoPlanarF(&srcBuf, &dstBuf, 0)
+                guard let dst = buf.baseAddress else { return }
+                Float16Conversion.toFloat32(src: src, dst: dst, count: count)
             }
         default:
             for i in 0..<count { out[i] = logits[i].floatValue }
         }
-        return out
     }
 
     static func applyRepetitionPenalty(
@@ -1407,12 +1610,18 @@ public actor CoherePipeline {
     }
 
     static func argmax(_ logits: [Float]) -> Int {
+        logits.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return 0 }
+            return argmax(base, count: buf.count)
+        }
+    }
+
+    /// Index of the first maximum (`vDSP_maxvi`); 0 for an empty buffer.
+    static func argmax(_ logits: UnsafePointer<Float>, count: Int) -> Int {
+        guard count > 0 else { return 0 }
         var maxIdx: vDSP_Length = 0
         var maxVal: Float = 0
-        logits.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            vDSP_maxvi(base, 1, &maxVal, &maxIdx, vDSP_Length(logits.count))
-        }
+        vDSP_maxvi(logits, 1, &maxVal, &maxIdx, vDSP_Length(count))
         return Int(maxIdx)
     }
 
