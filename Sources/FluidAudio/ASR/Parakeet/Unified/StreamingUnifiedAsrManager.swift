@@ -62,6 +62,9 @@ public actor StreamingUnifiedAsrManager {
     private var pendingTokenTimings: [TokenTiming] = []
 
     private var partialCallback: (@Sendable (String) -> Void)?
+
+    /// See `setEncoderOutputCallback(_:)`.
+    private var onEncoderOutput: StreamingEncoderOutputCallback?
     private var processedChunks: Int = 0
 
     // Vocabulary boosting (issue #851). The CTC spotter needs the segment's
@@ -71,7 +74,7 @@ public actor StreamingUnifiedAsrManager {
     // segment at a time (~15 s, matching the sliding-window batch cadence)
     // instead of per 1 s chunk — CTC keyword spans would straddle chunk
     // seams and a per-chunk CTC pass would dominate the step budget.
-    private var vocabularyBoosting: VocabularyBoostingSession?
+    private(set) var vocabularyBoosting: VocabularyBoostingSession?
     // Transcript already rescored (immutable prefix). The un-rescored tail
     // is the concatenation of `vocabTimings` token texts.
     private var rescoredTranscript: String = ""
@@ -224,19 +227,23 @@ public actor StreamingUnifiedAsrManager {
     /// - Parameters:
     ///   - vocabulary: Custom vocabulary context with terms to detect
     ///     (tokenize via `CustomVocabularyContext.loadWithCtcTokens`)
-    ///   - ctcModels: Pre-loaded CTC models for keyword spotting
+    ///   - ctcModels: Pre-loaded CTC models for keyword spotting;
+    ///     `tokenizer.json` is read from `ctcModels.directory` (or
+    ///     `CtcModels.defaultCacheDirectory(for:)` when `nil`)
     ///   - config: Optional rescorer configuration (default:
     ///     `VocabularyBoostingSession.itnDefaultConfig` — this engine's ITN
     ///     output needs the #702 spotter-rescue similarity floors)
+    ///   - thresholds: Rescoring thresholds (default: vocabulary-size defaults)
     /// - Throws: Error if rescorer initialization fails
     public func configureVocabularyBoosting(
         vocabulary: CustomVocabularyContext,
         ctcModels: CtcModels,
-        config: VocabularyRescorer.Config? = nil
+        config: VocabularyRescorer.Config? = nil,
+        thresholds: VocabularyBoostingSession.Thresholds = .default
     ) async throws {
         self.vocabularyBoosting = try await VocabularyBoostingSession(
             vocabulary: vocabulary, ctcModels: ctcModels,
-            config: config ?? VocabularyBoostingSession.itnDefaultConfig
+            config: config ?? VocabularyBoostingSession.itnDefaultConfig, thresholds: thresholds
         )
         // Anchor the retained-audio clock at the current stream position and
         // freeze any text decoded before boosting was enabled: audio for it
@@ -303,6 +310,9 @@ public actor StreamingUnifiedAsrManager {
     /// decoded word the term displaced and the scores behind the replacement,
     /// which `finish()`'s transcript cannot express. Empty when boosting is not
     /// configured, or when no segment has been rescored since the last call.
+    /// Each decision's `wordRange` / `tokenRange` is relative to the segment it
+    /// was rescored in, not to the stream, so it does not index the output of
+    /// `consumeTokenTimings()`.
     public func consumeVocabularyReplacements() -> [VocabularyRescorer.RescoringResult] {
         defer { pendingVocabReplacements.removeAll(keepingCapacity: true) }
         return pendingVocabReplacements
@@ -390,6 +400,18 @@ public actor StreamingUnifiedAsrManager {
             processedChunks += 1
             return
         }
+
+        // Feature-consumer hook
+        if let onEncoderOutput {
+            var outputs: [String: MLMultiArray] = [:]
+            for name in encoderOutput.featureNames {
+                if let value = encoderOutput.featureValue(for: name)?.multiArrayValue {
+                    outputs[name] = value
+                }
+            }
+            onEncoderOutput(outputs, range, plan.bufferStartFrame)
+        }
+
         let emissions = try rnntDecoder.decode(
             encoded: encoded, frameRange: range, globalFrameOffset: plan.bufferStartFrame
         )
@@ -495,10 +517,7 @@ public actor StreamingUnifiedAsrManager {
                 text: segmentText, tokenTimings: segmentTimings, audioSamples: vocabAudio
             )
         {
-            // The rescorer rebuilds its text as words joined by single spaces,
-            // dropping the segment's leading separator — restore it so the
-            // released text still butts cleanly against the rescored prefix.
-            releasedText = (segmentText.hasPrefix(" ") ? " " : "") + rescored.text
+            releasedText = Self.releasedSegmentText(segmentText, rescored: rescored)
             pendingVocabReplacements.append(contentsOf: rescored.replacements.filter { $0.shouldReplace })
         }
         rescoredTranscript += releasedText
@@ -518,6 +537,15 @@ public actor StreamingUnifiedAsrManager {
         if releasedText != segmentText, let callback = partialCallback {
             callback(currentTranscript())
         }
+    }
+
+    /// Text released for a rescored segment. A modified text is rebuilt by the rescorer as words joined by
+    /// single spaces, without the segment's leading separator, so restore it to butt cleanly against the
+    /// rescored prefix. An unmodified segment keeps its own text: the session then hands back the caller's text,
+    /// separator included, and prefixing it again doubled the space (#967).
+    static func releasedSegmentText(_ segmentText: String, rescored: VocabularyRescorer.RescoreOutput) -> String {
+        guard rescored.wasModified else { return segmentText }
+        return (segmentText.hasPrefix(" ") ? " " : "") + rescored.text
     }
 
     private func dropVocabAudio(count: Int) {
@@ -583,5 +611,19 @@ extension StreamingUnifiedAsrManager: StreamingAsrManager {
 
     public func setPartialTranscriptCallback(_ callback: @escaping @Sendable (String) -> Void) {
         self.partialCallback = callback
+    }
+
+    /// Register a hook that receives each encoder step's raw outputs (see
+    /// `StreamingEncoderOutputCallback`). Pass nil to remove.
+    ///
+    /// Each step re-encodes a window with left and right context. `localFrames` indexes the
+    /// time axis (axis 2) of `encoder` and covers only the frames that are new; the rest of the
+    /// window up to `encoder_length` is context that other steps report, and frames past it are
+    /// padding. Global frames restart at 0 after `reset()`.
+    ///
+    /// Runs synchronously on this actor before the window is decoded: copy what you need and
+    /// return quickly.
+    public func setEncoderOutputCallback(_ callback: StreamingEncoderOutputCallback?) {
+        self.onEncoderOutput = callback
     }
 }
