@@ -51,6 +51,12 @@ public enum KokoroAneVocoderPrecision: String, CaseIterable, Sendable {
         return Self.runsOnCpuPath(vocoderUnits) && acousticFrames >= Self.float32Frames ? .float32 : .float16
     }
 
+    /// 旧版离线语音包只含 FP16 时，自动模式继续使用已安装的声码器。
+    func forLegacyAssets(isOffline: Bool, hasFloat32Vocoder: Bool) -> KokoroAneVocoderPrecision {
+        guard self == .automatic, isOffline, !hasFloat32Vocoder else { return self }
+        return .float16
+    }
+
     /// The Vocoder loaded with the chain: fp32 for `.float32`, otherwise fp16, which `.float16` runs on
     /// every pass and `.automatic` below ``float32Frames``.
     var preloaded: KokoroAneVocoderPrecision { self == .float32 ? .float32 : .float16 }

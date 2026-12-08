@@ -194,6 +194,7 @@ public actor KokoroAneModelStore {
     /// v3: ``prewarm()`` ran since the store loaded.
     private var prewarmed = false
     private var models: [KokoroAneStage: MLModel] = [:]
+    private var legacyVocoderPrecision: KokoroAneVocoderPrecision?
     /// Legacy: the fp32 Vocoder loaded on demand next to the fp16 one under `.automatic` on the CPU path
     /// (``vocoderModel(acousticFrames:)``); `models[.vocoder]` holds the preloaded bundle.
     private var vocoderFloat32: MLModel?
@@ -227,6 +228,7 @@ public actor KokoroAneModelStore {
     /// `KokoroVocoder` below ``KokoroAneVocoderPrecision/float32Frames`` acoustic frames, the fp32
     /// `KokoroVocoder_v2` from there on, loaded by the first such pass; the fp16 Vocoder on every pass
     /// of a GPU route. `.float16` and `.float32` force one bundle on every pass. Both runtimes.
+    /// 旧版离线语音包缺少可选 FP32 声码器时，自动模式沿用随包安装的 FP16。
     ///
     /// `foldedGenerator` (ANE-v3 only): on a Metal-free routing, run the masked decoder and the
     /// all-ANE `KokoroGeneratorFold_<bucket>` packages instead of the base Noise/Vocoder/Tail
@@ -275,11 +277,9 @@ public actor KokoroAneModelStore {
     }
 
     private func loadModels() async throws {
-        // The policy is logged once here, for both runtimes; `.automatic` decides per pass. The fp32
-        // bundle is fetched now whenever a pass can need it, so a later long pass never waits on the network.
-        logger.info(vocoderPrecision.loadDescription(vocoderUnits: computeUnits.vocoder))
-        let fetchesFloat32 = vocoderPrecision.mayRunFloat32(vocoderUnits: computeUnits.vocoder)
         if version == .v3 {
+            logger.info(vocoderPrecision.loadDescription(vocoderUnits: computeUnits.vocoder))
+            let fetchesFloat32 = vocoderPrecision.mayRunFloat32(vocoderUnits: computeUnits.vocoder)
             guard #available(macOS 15, iOS 18, tvOS 18, *) else {
                 throw KokoroAneError.inputProcessingFailed("ANE-v3 requires macOS 15 / iOS 18 or newer")
             }
@@ -329,6 +329,17 @@ public actor KokoroAneModelStore {
             return
         }
 
+        let float32Bundle = try KokoroAneResourceDownloader.repositoryDirectory(variant: variant, directory: directory)
+            .appendingPathComponent(ModelNames.KokoroAne.vocoderFloat32)
+        let legacyPrecision = vocoderPrecision.forLegacyAssets(
+            isOffline: ModelHub.offlineMode,
+            hasFloat32Vocoder: FileManager.default.fileExists(atPath: float32Bundle.path))
+        if legacyPrecision == vocoderPrecision {
+            logger.info(legacyPrecision.loadDescription(vocoderUnits: computeUnits.vocoder))
+        } else {
+            logger.info("Kokoro \(variant.rawValue) 离线语音包缺少可选 FP32 声码器，使用 FP16：\(float32Bundle.path)")
+        }
+        let fetchesFloat32 = legacyPrecision.mayRunFloat32(vocoderUnits: computeUnits.vocoder)
         let repoDir = try await KokoroAneResourceDownloader.ensureModels(
             variant: variant, directory: directory,
             additionalModelNames: fetchesFloat32 ? [ModelNames.KokoroAne.vocoderFloat32] : [])
@@ -338,7 +349,7 @@ public actor KokoroAneModelStore {
 
         var pendingModels: [KokoroAneStage: MLModel] = [:]
         for stage in KokoroAneStage.allCases {
-            let bundleName = Self.bundleName(for: stage, vocoderPrecision: vocoderPrecision)
+            let bundleName = Self.bundleName(for: stage, vocoderPrecision: legacyPrecision)
             let stageStart = Date()
             let model = try Self.openModel(
                 named: bundleName, in: repoDir, units: computeUnits.units(for: stage))
@@ -359,6 +370,7 @@ public actor KokoroAneModelStore {
         // and recompile, which is OK — that's the documented contract.
         try Task.checkCancellation()
         self.models = pendingModels
+        self.legacyVocoderPrecision = legacyPrecision
         self.vocab = loadedVocab
         self.repoDirectory = repoDir
 
@@ -387,9 +399,10 @@ public actor KokoroAneModelStore {
     /// `KokoroVocoder_v2`, loaded by the first such pass (``ensureVocoderFloat32()``) and kept. Records
     /// ``lastVocoderPrecision``.
     func vocoderModel(acousticFrames: Int) async throws -> MLModel {
-        let precision = vocoderPrecision.resolved(vocoderUnits: computeUnits.vocoder, acousticFrames: acousticFrames)
+        let policy = legacyVocoderPrecision ?? vocoderPrecision
+        let precision = policy.resolved(vocoderUnits: computeUnits.vocoder, acousticFrames: acousticFrames)
         lastVocoderPrecision = precision
-        guard precision == .float32, vocoderPrecision.loadsFloat32OnDemand(vocoderUnits: computeUnits.vocoder)
+        guard precision == .float32, policy.loadsFloat32OnDemand(vocoderUnits: computeUnits.vocoder)
         else { return try model(for: .vocoder) }
         return try await ensureVocoderFloat32(acousticFrames: acousticFrames)
     }
@@ -878,6 +891,7 @@ public actor KokoroAneModelStore {
         vocoderFloat32Task?.cancel()
         vocoderFloat32Task = nil
         vocoderFloat32 = nil
+        legacyVocoderPrecision = nil
         lastVocoderPrecision = nil
         prewarmed = false
         v3Pipeline = nil

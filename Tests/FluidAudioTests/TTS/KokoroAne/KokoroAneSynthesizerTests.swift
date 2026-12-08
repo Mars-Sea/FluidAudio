@@ -18,6 +18,28 @@ final class KokoroAneStageBundleNameTests: XCTestCase {
         XCTAssertEqual(ModelNames.KokoroAne.prosody, "KokoroProsody_v2.mlmodelc")
     }
 
+    func testOfflineLegacyAutomaticVocoderCanUseAnExistingFloat16OnlyPack() {
+        let precision = KokoroAneVocoderPrecision.automatic.forLegacyAssets(
+            isOffline: true, hasFloat32Vocoder: false)
+
+        XCTAssertFalse(precision.mayRunFloat32(vocoderUnits: .cpuAndNeuralEngine))
+        XCTAssertEqual(
+            precision.resolved(
+                vocoderUnits: .cpuAndNeuralEngine,
+                acousticFrames: KokoroAneVocoderPrecision.float32Frames),
+            .float16)
+    }
+
+    func testLegacyFallbackPreservesAutomaticWhenAvailableAndHonorsExplicitPrecision() {
+        let automatic = KokoroAneVocoderPrecision.automatic
+        XCTAssertEqual(automatic.forLegacyAssets(isOffline: true, hasFloat32Vocoder: true), .automatic)
+        XCTAssertEqual(automatic.forLegacyAssets(isOffline: false, hasFloat32Vocoder: false), .automatic)
+        XCTAssertEqual(
+            KokoroAneVocoderPrecision.float32.forLegacyAssets(isOffline: true, hasFloat32Vocoder: false), .float32)
+        XCTAssertEqual(
+            KokoroAneVocoderPrecision.float16.forLegacyAssets(isOffline: true, hasFloat32Vocoder: false), .float16)
+    }
+
     func testVocoderPrecisionFollowsTheRouteAndTheFrameCount() {
         // `.automatic` (the default) decides per pass wherever the flexible fp16 graph would run on the
         // Core ML CPU path, which corrupts long openings on SME CPUs (#1135): `.cpuOnly`, and
